@@ -28,11 +28,54 @@
       display: block;
       max-width: 100vw;
       max-height: 100vh;
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+    }
+
+    .actions {
+      position: fixed;
+      bottom: 18px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 10px;
+      z-index: 20;
+    }
+
+    .action-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.22);
+      background: rgba(12, 12, 16, 0.72);
+      color: #f4f4f6;
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 8px 16px;
+      border-radius: 999px;
+      backdrop-filter: blur(10px);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background 0.16s ease, border-color 0.16s ease, transform 0.12s ease;
+    }
+
+    .action-btn:hover {
+      background: rgba(255, 255, 255, 0.16);
+      border-color: rgba(255, 255, 255, 0.5);
+    }
+
+    .action-btn:active {
+      transform: scale(0.95);
     }
   </style>
 </head>
 <body>
   <canvas id="canvas"></canvas>
+  <div class="actions">
+    <button class="action-btn" id="btn-replay" type="button">Reveal Again</button>
+    <button class="action-btn" id="btn-download" type="button">Download</button>
+  </div>
 
   <script>
     (function () {
@@ -59,7 +102,17 @@
       let distGrid = new Float32Array(0);
       let jitterGrid = new Float32Array(0);
       let phaseGrid = new Float32Array(0);
+      let offX = new Float32Array(0);
+      let offY = new Float32Array(0);
+      let velX = new Float32Array(0);
+      let velY = new Float32Array(0);
       let maxDist = 1;
+
+      // Pointer / touch bubble tracking (in canvas pixel coordinates)
+      let ptrX = -9999;
+      let ptrY = -9999;
+      let ptrActive = 0;
+      let ptrTimer = null;
       let animStart = performance.now();
       let ready = false;
 
@@ -93,6 +146,10 @@
         distGrid = new Float32Array(total);
         jitterGrid = new Float32Array(total);
         phaseGrid = new Float32Array(total);
+        offX = new Float32Array(total);
+        offY = new Float32Array(total);
+        velX = new Float32Array(total);
+        velY = new Float32Array(total);
         maxDist = 0;
 
         let seed = 20261217;
@@ -209,13 +266,149 @@
             }
 
             if (alpha <= 0.03) continue;
+
+            // Spring-physics bubble displacement when cursor or finger moves nearby
+            const baseX = (c + 0.5) * cellW;
+            let drawX = baseX;
+            let drawY = cy;
+
+            if (ptrActive > 0.01) {
+              const dx = (baseX + offX[i]) - ptrX;
+              const dy = (cy + offY[i]) - ptrY;
+              const d2 = dx * dx + dy * dy;
+              const radius = Math.min(W, H) * 0.16;
+              if (d2 < radius * radius) {
+                const dist = Math.sqrt(d2) || 0.001;
+                const force = (1.0 - dist / radius) * ptrActive;
+                const push = force * force * 4.2;
+                // Push radially outward + slight upward float like bubbles
+                velX[i] += (dx / dist) * push + Math.sin(timeSec * 4.0 + phaseGrid[i]) * force * 0.28;
+                velY[i] += (dy / dist) * push - force * 0.9;
+                // Subtle bubble highlight
+                cr = Math.min(255, cr + Math.round(force * 55));
+                cg = Math.min(255, cg + Math.round(force * 55));
+                cb = Math.min(255, cb + Math.round(force * 55));
+              }
+            }
+
+            // Smooth spring back to true portrait spot + fluid damping
+            velX[i] = (velX[i] - offX[i] * 0.085) * 0.80;
+            velY[i] = (velY[i] - offY[i] * 0.085) * 0.80;
+            offX[i] += velX[i];
+            offY[i] += velY[i];
+
+            const mag = Math.hypot(offX[i], offY[i]);
+            drawX = baseX + offX[i];
+            drawY = cy + offY[i];
+
             ctx.fillStyle = `rgba(${cr},${cg},${cb},${alpha.toFixed(2)})`;
-            ctx.fillText(ch, (c + 0.5) * cellW, cy);
+            if (mag > 1.8) {
+              // Slightly puff up displaced letters like floating bubbles
+              const scale = Math.min(1.48, 1.0 + mag / 42.0);
+              ctx.save();
+              ctx.translate(drawX, drawY);
+              ctx.scale(scale, scale);
+              ctx.fillText(ch, 0, 0);
+              ctx.restore();
+            } else {
+              ctx.fillText(ch, drawX, drawY);
+            }
           }
         }
       }
 
-      window.addEventListener('click', () => {
+      const btnReplay = document.getElementById('btn-replay');
+      const btnDownload = document.getElementById('btn-download');
+
+      function setPointerFromClient(clientX, clientY) {
+        const rect = canvas.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+
+        // Convert CSS pixels to the canvas backing-store pixels (also works on Retina screens).
+        ptrX = ((clientX - rect.left) / rect.width) * canvas.width;
+        ptrY = ((clientY - rect.top) / rect.height) * canvas.height;
+        ptrActive = 1.0;
+
+        // Keep the interaction alive while the finger/mouse is moving.
+        clearTimeout(ptrTimer);
+        ptrTimer = setTimeout(() => { ptrActive = 0.0; }, 550);
+      }
+
+      function fadePointerOut(delay = 350) {
+        clearTimeout(ptrTimer);
+        ptrTimer = setTimeout(() => { ptrActive = 0.0; }, delay);
+      }
+
+      // Pointer Events cover modern browsers. Capture the pointer so movement
+      // continues to be received even when a finger slides beyond the canvas.
+      canvas.addEventListener('pointerdown', (e) => {
+        setPointerFromClient(e.clientX, e.clientY);
+        if (e.pointerType === 'touch' && canvas.setPointerCapture) {
+          try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+      });
+
+      canvas.addEventListener('pointermove', (e) => {
+        if (e.pointerType === 'touch' || e.buttons > 0 || e.pointerType === 'mouse') {
+          setPointerFromClient(e.clientX, e.clientY);
+        }
+      });
+
+      canvas.addEventListener('pointerup', (e) => {
+        if (e.pointerType === 'touch' && canvas.releasePointerCapture &&
+            canvas.hasPointerCapture && canvas.hasPointerCapture(e.pointerId)) {
+          try { canvas.releasePointerCapture(e.pointerId); } catch (_) {}
+        }
+        fadePointerOut(350);
+      });
+
+      canvas.addEventListener('pointercancel', () => fadePointerOut(150));
+      canvas.addEventListener('pointerleave', (e) => {
+        // Do not kill touch interaction on pointerleave: mobile browsers can
+        // fire it while a finger is still sliding.
+        if (e.pointerType !== 'touch') ptrActive = 0.0;
+      });
+
+      // iOS Safari and older mobile-browser fallback. Listen on window in the
+      // capture phase so the drag keeps working after the finger leaves canvas.
+      canvas.addEventListener('touchstart', (e) => {
+        if (e.changedTouches && e.changedTouches[0]) {
+          const t = e.changedTouches[0];
+          setPointerFromClient(t.clientX, t.clientY);
+        }
+      }, { passive: true });
+
+      window.addEventListener('touchmove', (e) => {
+        if (e.touches && e.touches[0]) {
+          if (e.cancelable) e.preventDefault();
+          const t = e.touches[0];
+          setPointerFromClient(t.clientX, t.clientY);
+        }
+      }, { passive: false, capture: true });
+
+      window.addEventListener('touchend', () => fadePointerOut(350), { passive: true });
+      window.addEventListener('touchcancel', () => fadePointerOut(150), { passive: true });
+
+      btnReplay.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (ready) {
+          offX.fill(0); offY.fill(0); velX.fill(0); velY.fill(0);
+          animStart = performance.now();
+        }
+      });
+
+      btnDownload.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (!ready) return;
+        const link = document.createElement('a');
+        link.download = 'portrait.png';
+        link.href = canvas.toDataURL('image/png');
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+      });
+
+      canvas.addEventListener('click', () => {
         if (ready) animStart = performance.now();
       });
 
